@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.5.3](https://github.com/utahta/herdr-hop/compare/v0.5.2...v0.5.3) - 2026-12-23
+
+- Show one row per workspace when several share a directory by @utahta in https://github.com/utahta/herdr-hop/pull/17
+
 ## [v0.5.2](https://github.com/utahta/herdr-hop/compare/v0.5.1...v0.5.2) - 2026-10-28
 
 - Make read-only directories writable before removing a worktree by @utahta in https://github.com/utahta/herdr-hop/pull/15
