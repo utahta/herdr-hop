@@ -101,15 +101,19 @@ type Candidate struct {
 	RepoLabel string
 	// OpenState is the open/closed/unknown status.
 	OpenState OpenState
-	// OpenWorkspaceID is the switch target when OpenState == OpenOpen: for
-	// worktree rows it is worktree list's open_workspace_id; for repo rows the
-	// lowest-numbered path-matching workspace; for workspace rows the workspace itself.
+	// OpenWorkspaceID is the switch target when OpenState == OpenOpen: for a
+	// worktree row with at most one matching workspace it is worktree list's
+	// open_workspace_id; for every other row the workspace the row stands for.
 	OpenWorkspaceID string
-	// OpenCount is the number of workspaces matching this row's path (badge only).
+	// OpenCount is the number of workspaces matching this row's path. Above 1
+	// the path has one row per workspace, each carrying the full count.
 	OpenCount int
+	// WorkspaceName is "number:label" of the row's workspace, set only when
+	// OpenCount > 1: it is what tells the rows of one path apart.
+	WorkspaceName string
 	// WorkspaceIDs are the snapshot matches used to look up hop visit history.
 	WorkspaceIDs []string
-	// AgentStatus is the highest-priority status of the path-matching workspaces.
+	// AgentStatus is the status of the row's workspace.
 	AgentStatus string
 	// RepoID is "host/owner/repo" (lower-cased) derived from the origin remote,
 	// or "" when unknown. It identifies the repository independently of where
@@ -399,7 +403,8 @@ func Load(h Lister, g WorktreeLister, targets []scan.Target, searchPaths []strin
 // the snapshot only knows herdr's own worktree workspaces, while herdr's
 // authoritative open_workspace_id also counts a plain workspace sitting on
 // the worktree's path. ApplyWorktreeStates overwrites it once the background
-// `herdr worktree list` pass delivers.
+// `herdr worktree list` pass delivers, except on the rows of a worktree open
+// in several workspaces: each of those already names its own.
 func Merge(repos []scan.Repo, worktrees []gitx.WorktreeListing, failed map[string]bool, snap *herdr.Snapshot, searchPaths []string) []Candidate {
 	byPath := map[string]*Candidate{}
 	var order []string
@@ -452,16 +457,9 @@ func Merge(repos []scan.Repo, worktrees []gitx.WorktreeListing, failed map[strin
 	}
 
 	var standalone []Candidate
+	standaloneOn := map[string]int{}
+	matches := map[string][]herdr.Workspace{}
 	if snap != nil {
-		type wsMatch struct {
-			id     string
-			number int
-			// worktree: the workspace is herdr's worktree workspace for this
-			// path (Worktree.CheckoutPath). Only these are trusted for the
-			// provisional worktree open state.
-			worktree bool
-		}
-		matches := map[string][]wsMatch{}
 		for _, ws := range snap.Workspaces {
 			p := workspacePath(ws, snap)
 			// Merge only into actionable rows. A KindUnknown row cannot be
@@ -469,54 +467,65 @@ func Merge(repos []scan.Repo, worktrees []gitx.WorktreeListing, failed map[strin
 			// keep it as a standalone (focusable) row instead.
 			if p != "" {
 				if row, ok := byPath[p]; ok && row.Kind != KindUnknown {
-					matches[p] = append(matches[p], wsMatch{ws.ID, ws.Number, ws.Worktree != nil})
-					row.WorkspaceIDs = append(row.WorkspaceIDs, ws.ID)
-					if AgentStatusPriority(ws.AgentStatus) > AgentStatusPriority(row.AgentStatus) {
-						row.AgentStatus = ws.AgentStatus
-					}
-					if ws.Focused {
-						row.Current = true
-					}
+					matches[p] = append(matches[p], ws)
 					continue
 				}
 			}
 			standalone = append(standalone, Candidate{
 				Kind: KindWorkspace, Path: p, Label: workspaceLabel(ws, p, searchPaths),
 				OpenState: OpenOpen, OpenWorkspaceID: ws.ID, OpenCount: 1, Current: ws.Focused,
-				AgentStatus:  ws.AgentStatus,
-				WorkspaceIDs: []string{ws.ID},
+				AgentStatus:   ws.AgentStatus,
+				WorkspaceIDs:  []string{ws.ID},
+				WorkspaceName: workspaceName(ws),
 			})
+			standaloneOn[p]++
 		}
-		for p, ms := range matches {
-			c := byPath[p]
-			c.OpenCount = len(ms)
-			sort.Slice(ms, func(i, j int) bool { return ms[i].number < ms[j].number })
-			switch c.Kind {
-			case KindRepo:
-				c.OpenState = OpenOpen
-				c.OpenWorkspaceID = ms[0].id
-			case KindWorktree:
-				// Provisional: trust only herdr worktree workspaces here;
-				// ApplyWorktreeStates delivers the authoritative answer.
-				for _, m := range ms {
-					if m.worktree {
-						c.OpenState = OpenOpen
-						c.OpenWorkspaceID = m.id
-						break
-					}
-				}
-			}
-			// unknown rows are never actionable.
+	}
+	for i := range standalone {
+		c := &standalone[i]
+		// Without a path the label is the workspace's own already.
+		if n := standaloneOn[c.Path]; c.Path != "" && n > 1 {
+			c.OpenCount = n
+		} else {
+			c.WorkspaceName = ""
 		}
 	}
 
 	out := make([]Candidate, 0, len(order)+len(standalone))
 	for _, p := range order {
-		out = append(out, *byPath[p])
+		out = append(out, openRows(*byPath[p], matches[p])...)
 	}
 	sort.SliceStable(standalone, func(i, j int) bool { return standalone[i].Label < standalone[j].Label })
 	out = append(out, standalone...)
 	return out
+}
+
+// openRows is checkout row c as shown given the workspaces open on its path:
+// c itself when there is none, else one row per workspace, by number.
+func openRows(c Candidate, open []herdr.Workspace) []Candidate {
+	if len(open) == 0 {
+		return []Candidate{c}
+	}
+	sort.Slice(open, func(i, j int) bool { return open[i].Number < open[j].Number })
+	rows := make([]Candidate, 0, len(open))
+	for _, ws := range open {
+		row := c
+		row.OpenCount = len(open)
+		row.WorkspaceIDs = []string{ws.ID}
+		row.AgentStatus = ws.AgentStatus
+		row.Current = ws.Focused
+		if len(open) > 1 {
+			row.WorkspaceName = workspaceName(ws)
+		}
+		// Whether a lone plain workspace on a worktree's path counts as the
+		// worktree being open is left to ApplyWorktreeStates.
+		if c.Kind == KindRepo || ws.Worktree != nil || len(open) > 1 {
+			row.OpenState = OpenOpen
+			row.OpenWorkspaceID = ws.ID
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // WorktreeStateResult is the authoritative worktree open state of one load,
@@ -571,14 +580,17 @@ func WorktreeStates(ctx context.Context, h Lister, cands []Candidate) WorktreeSt
 	return res
 }
 
-// ApplyWorktreeStates overwrites the provisional worktree open states with
-// herdr's answer: open in the reported workspace, closed when the listing
-// covered the repository but reports no workspace, and unknown when the
-// listing failed (Open then refuses rather than risking a duplicate).
+// ApplyWorktreeStates overwrites the provisional worktree open states (rows
+// with OpenCount > 1 have none, and are left alone) with herdr's answer: open
+// in the reported workspace, closed when the listing covered the repository
+// but reports no workspace, and unknown when the listing failed (Open then
+// refuses rather than risking a duplicate).
 func ApplyWorktreeStates(cands []Candidate, st WorktreeStateResult) {
 	for i := range cands {
 		c := &cands[i]
-		if c.Kind != KindWorktree {
+		if c.Kind != KindWorktree || c.OpenCount > 1 {
+			// The list names a single workspace per worktree; applied to the
+			// rows of a shared one, it would point them all at the same place.
 			continue
 		}
 		if !st.OK[c.RepoRoot] {
@@ -640,6 +652,11 @@ func workspacePath(ws herdr.Workspace, snap *herdr.Snapshot) string {
 		return ""
 	}
 	return ""
+}
+
+// workspaceName is a workspace's Candidate.WorkspaceName.
+func workspaceName(ws herdr.Workspace) string {
+	return fmt.Sprintf("%d:%s", ws.Number, ws.Label)
 }
 
 func workspaceLabel(ws herdr.Workspace, path string, searchPaths []string) string {
