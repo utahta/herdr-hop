@@ -365,6 +365,8 @@ type rowSeg struct {
 	text  string
 	style lipgloss.Style
 	quiet bool
+	// pinned starts the part of a left cell that clipLeft shortens last.
+	pinned bool
 }
 
 // segsWidth is the display width of a row's segments.
@@ -451,6 +453,10 @@ func (m HopModel) rowSegs(i int) []rowSeg {
 		segs = append(segs, matchedSegs(c.Branch, styleDim, mi.branch, false)...)
 		add(")", styleDim)
 	}
+	if c.WorkspaceName != "" {
+		segs = append(segs, rowSeg{text: "  ", style: styleDim, pinned: true})
+		segs = append(segs, matchedSegs(c.WorkspaceName, styleDim, mi.workspace, false)...)
+	}
 	if idx := m.view[i]; idx < len(m.cands) {
 		if n := disp(prNote(m.notes, idx)); n != "" {
 			add(n, styleOpen)
@@ -477,9 +483,6 @@ func (m HopModel) badge(i int) (string, lipgloss.Style) {
 			glyph, style = "●", styleDone
 		case "idle":
 			glyph, style = "○", styleOpen
-		}
-		if c.OpenCount > 1 {
-			glyph = fmt.Sprintf("%s%d", glyph, c.OpenCount)
 		}
 		return glyph, style
 	case (c.Kind == hop.KindRepo || c.Kind == hop.KindWorktree) && c.OpenState == hop.OpenUnknown:
@@ -510,16 +513,17 @@ func (m HopModel) pathColumn(i int) []rowSeg {
 // ellipsis: a row that wraps would break the one-line-per-row geometry the
 // viewport math relies on.
 func truncateSegs(segs []rowSeg, width int) []rowSeg {
-	used := 0
+	if segsWidth(segs) <= width {
+		return segs
+	}
+	budget := width - 1 // one column for the ellipsis
+	if budget < 0 {
+		return nil
+	}
 	for i, s := range segs {
-		w := lipgloss.Width(s.text)
-		if used+w <= width {
-			used += w
+		if w := lipgloss.Width(s.text); w <= budget {
+			budget -= w
 			continue
-		}
-		budget := width - used - 1 // one column for the ellipsis
-		if budget < 0 {
-			return append([]rowSeg{}, segs[:i]...)
 		}
 		var b strings.Builder
 		for _, r := range s.text {
@@ -530,16 +534,30 @@ func truncateSegs(segs []rowSeg, width int) []rowSeg {
 			budget -= rw
 			b.WriteRune(r)
 		}
-		return append(append([]rowSeg{}, segs[:i]...), rowSeg{text: b.String() + "…", style: s.style, quiet: s.quiet})
+		s.text = b.String() + "…"
+		return append(slices.Clone(segs[:i]), s)
 	}
 	return segs
 }
 
+// clipLeft is truncateSegs for a left cell. What precedes a pinned segment
+// gives way first: rows of one path differ only in the workspace name behind
+// it. The pinned part is held to half the width in turn; its number leads.
+func clipLeft(segs []rowSeg, width int) []rowSeg {
+	i := slices.IndexFunc(segs, func(s rowSeg) bool { return s.pinned })
+	if i < 0 {
+		return truncateSegs(segs, width)
+	}
+	head := truncateSegs(segs[:i], width-min(segsWidth(segs[i:]), width/2))
+	return slices.Concat(head, truncateSegs(segs[i:], width-segsWidth(head)))
+}
+
 // rowMatch is the matched rune positions of one filtered row.
 type rowMatch struct {
-	label  []int // rune indexes into Candidate.Label
-	branch []int // rune indexes into Candidate.Branch
-	repo   []int // rune indexes into Candidate.RepoLabel
+	label     []int // rune indexes into Candidate.Label
+	branch    []int // rune indexes into Candidate.Branch
+	repo      []int // rune indexes into Candidate.RepoLabel
+	workspace []int // rune indexes into Candidate.WorkspaceName
 }
 
 func (m HopModel) Init() tea.Cmd { return tea.Batch(textinput.Blink, m.load(m.loadGen)) }
@@ -983,7 +1001,7 @@ func (m HopModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.errMsg = "select a repository or worktree row to create a worktree from"
 				return m, nil
 			}
-			if c.Kind == hop.KindWorktree && m.wtStateGen != m.loadGen {
+			if c.Kind == hop.KindWorktree && c.OpenCount <= 1 && m.wtStateGen != m.loadGen {
 				// The authoritative open state (herdr worktree list) has not
 				// arrived: queue the open instead of acting on the
 				// provisional state, and run it on wtStateMsg (~150ms).
@@ -1051,7 +1069,8 @@ func (m HopModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // per repository with worktrees; the server answers them one at a time,
 // ~50ms each, so doing this during Build would dominate the load). Until
 // its wtStateMsg lands, worktree rows show the provisional state and Enter
-// on one is queued. No-op while loading, or once started for this load.
+// on one is queued, unless the row already names its workspace (OpenCount >
+// 1). No-op while loading, or once started for this load.
 func (m *HopModel) startWorktreeStates() tea.Cmd {
 	if m.loading || m.wtStateGen == m.loadGen || m.wtStateStarted == m.loadGen {
 		return nil
@@ -1262,8 +1281,8 @@ func (m *HopModel) buildFiltered(q string) {
 			rows = append(rows, scored{i, 0, score})
 			continue
 		}
-		if score, pos, ok := composite(c.Label, c.Branch, c.RepoLabel); ok {
-			m.matches[i] = rowMatch{label: pos[0], branch: pos[1], repo: pos[2]}
+		if score, pos, ok := composite(c.Label, c.Branch, c.RepoLabel, c.WorkspaceName); ok {
+			m.matches[i] = rowMatch{label: pos[0], branch: pos[1], repo: pos[2], workspace: pos[3]}
 			rows = append(rows, scored{i, 1, score})
 		}
 	}
@@ -1277,6 +1296,43 @@ func (m *HopModel) buildFiltered(q string) {
 	m.cursor = 0
 	for _, row := range rows {
 		m.view = append(m.view, row.index)
+	}
+	m.rankSharedPaths(strings.Fields(strings.ToLower(q)))
+}
+
+// rankSharedPaths reorders the rows of each path open in several workspaces,
+// within the places they hold in the view, by how well words name the
+// workspace. The match score cannot decide this: "2" hits the label of every
+// row of "api-2" alike.
+func (m *HopModel) rankSharedPaths(words []string) {
+	rank := func(idx int) int {
+		name := strings.ToLower(m.cands[idx].WorkspaceName)
+		number, _, _ := strings.Cut(name, ":")
+		n := 0
+		for _, w := range words {
+			if w == number {
+				n += 2
+			} else if strings.Contains(name, w) {
+				n++
+			}
+		}
+		return n
+	}
+	places := map[string][]int{}
+	for i, idx := range m.view {
+		if c := m.cands[idx]; c.WorkspaceName != "" {
+			places[c.Path] = append(places[c.Path], i)
+		}
+	}
+	for _, at := range places {
+		rows := make([]int, len(at))
+		for i, p := range at {
+			rows[i] = m.view[p]
+		}
+		sort.SliceStable(rows, func(a, b int) bool { return rank(rows[a]) > rank(rows[b]) })
+		for i, p := range at {
+			m.view[p] = rows[i]
+		}
 	}
 }
 
@@ -1338,6 +1394,8 @@ func (m *HopModel) restoreFocus() {
 				continue
 			}
 		} else if c.Path != m.focusRow.Path {
+			continue
+		} else if m.focusRow.OpenCount > 1 && c.OpenWorkspaceID != m.focusRow.OpenWorkspaceID {
 			continue
 		}
 		m.cursor = i
@@ -1730,7 +1788,7 @@ func (m HopModel) View() string {
 		if badgeW > 0 || c.Path != "" {
 			// A left cell wider than the (capped) column is clipped first,
 			// so the glyph and path columns still fit on the line.
-			segs = truncateSegs(segs, leftW)
+			segs = clipLeft(segs, leftW)
 			if pad := leftW - segsWidth(segs); pad > 0 {
 				segs = append(segs, rowSeg{text: strings.Repeat(" ", pad)})
 			}

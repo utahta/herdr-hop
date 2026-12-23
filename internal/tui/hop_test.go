@@ -198,12 +198,12 @@ func TestHopModelAgentBadge(t *testing.T) {
 		color  string
 	}{
 		{"working", hop.OpenOpen, 1, "●", "3"},
-		{"blocked", hop.OpenOpen, 2, "●2", "1"},
+		{"blocked", hop.OpenOpen, 2, "●", "1"},
 		{"done", hop.OpenOpen, 1, "●", "6"},
-		{"idle", hop.OpenOpen, 3, "○3", "2"},
+		{"idle", hop.OpenOpen, 3, "○", "2"},
 		{"unknown", hop.OpenOpen, 1, "·", "8"},
 		{"", hop.OpenOpen, 0, "·", "8"},
-		{"future_status", hop.OpenOpen, 2, "·2", "8"},
+		{"future_status", hop.OpenOpen, 2, "·", "8"},
 		{"blocked", hop.OpenUnknown, 1, "?", "3"},
 		{"working", hop.OpenClosed, 1, "", ""},
 	} {
@@ -221,11 +221,106 @@ func TestHopModelAgentBadge(t *testing.T) {
 	}
 }
 
+func TestSharedPathRows(t *testing.T) {
+	fc := &fakeClient{}
+	m := NewHop(config.Config{SearchPaths: []string{"/r"}}, fc, &fakeCloner{}, log.New(io.Discard, "", 0), false)
+	cands := []hop.Candidate{
+		{Kind: hop.KindRepo, Path: "/r/api", Label: "acme/api", OpenState: hop.OpenOpen, OpenWorkspaceID: "w1", OpenCount: 2, WorkspaceName: "1:api"},
+		{Kind: hop.KindRepo, Path: "/r/api", Label: "acme/api", OpenState: hop.OpenOpen, OpenWorkspaceID: "w2", OpenCount: 2, WorkspaceName: "2:review"},
+		{Kind: hop.KindWorktree, Path: "/w/x", Label: "x", Branch: "feat", RepoRoot: "/r/api", RepoLabel: "acme/api", OpenState: hop.OpenOpen, OpenWorkspaceID: "w3", OpenCount: 2, WorkspaceName: "3:feat"},
+		{Kind: hop.KindWorktree, Path: "/w/x", Label: "x", Branch: "feat", RepoRoot: "/r/api", RepoLabel: "acme/api", OpenState: hop.OpenOpen, OpenWorkspaceID: "w4", OpenCount: 2, WorkspaceName: "4:tests"},
+	}
+	mm, _ := m.Update(loadedMsg{cands: cands, gen: 1, occupancy: hop.Occupancy{OK: true}})
+	mm, _ = mm.(HopModel).Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	m = mm.(HopModel)
+	if v := stripANSI(m.View()); !strings.Contains(v, "acme/api  1:api") || !strings.Contains(v, "acme/api  2:review") || !strings.Contains(v, "feat  4:tests") {
+		t.Fatalf("rows of one path must be told apart:\n%s", v)
+	}
+
+	// The worktree states have not arrived: these rows know their workspace
+	// already, so Enter must act at once.
+	for query, want := range map[string]string{"api review": "focus w2", "api 1": "focus w1", "feat tests": "focus w4"} {
+		fc.calls = nil
+		q := m
+		q.input.SetValue(query)
+		q.refilter()
+		_, cmd := q.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		if cmd == nil {
+			t.Errorf("%q: Enter did nothing", query)
+			continue
+		}
+		if cmd(); strings.Join(fc.calls, ",") != want {
+			t.Errorf("%q: calls = %v, want %s", query, fc.calls, want)
+		}
+	}
+
+	m.focusRow = &cands[1]
+	m.restoreFocus()
+	if c, _ := m.selected(); c.OpenWorkspaceID != "w2" {
+		t.Errorf("the cursor must return to the same workspace, got %+v", c)
+	}
+}
+
+func TestSharedPathRowsRankByWorkspace(t *testing.T) {
+	var cands []hop.Candidate
+	for i, name := range []string{"1:api", "2:review", "12:api"} {
+		cands = append(cands, hop.Candidate{Kind: hop.KindRepo, Path: "/r/api-2", Label: "acme/api-2", OpenState: hop.OpenOpen, OpenWorkspaceID: fmt.Sprintf("w%d", i), OpenCount: 3, WorkspaceName: name})
+	}
+	cands = append(cands, hop.Candidate{Kind: hop.KindRepo, Path: "/r/api-20", Label: "acme/api-20", OpenState: hop.OpenClosed})
+	m := NewHop(config.Config{SearchPaths: []string{"/r"}}, &fakeClient{}, &fakeCloner{}, log.New(io.Discard, "", 0), false)
+	mm, _ := m.Update(loadedMsg{cands: cands, gen: 1, occupancy: hop.Occupancy{OK: true}})
+	m = mm.(HopModel)
+	for query, want := range map[string]string{
+		"2": "2:review", "api 2": "2:review", "api-2 2": "2:review", "api-2 review": "2:review",
+		"api-2 1": "1:api", "api-2 12": "12:api", "api-2": "1:api",
+	} {
+		m.input.SetValue(query)
+		m.refilter()
+		if c, _ := m.selected(); c.WorkspaceName != want {
+			t.Errorf("%q selects %q, want %q", query, c.WorkspaceName, want)
+		}
+	}
+}
+
+func TestSharedPathRowsNarrow(t *testing.T) {
+	var cands []hop.Candidate
+	for _, name := range []string{"1:utahta/herdr-hop", "2:a-workspace-name-longer-than-the-whole-cell-it-is-shown-in"} {
+		cands = append(cands, hop.Candidate{Kind: hop.KindWorktree, Path: "/w/x", Label: "x", Branch: "feature/show-a-row-per-workspace", RepoRoot: "/r/hop", RepoLabel: "utahta/herdr-hop", OpenState: hop.OpenOpen, OpenCount: 2, WorkspaceName: name})
+	}
+	m := NewHop(config.Config{SearchPaths: []string{"/r"}}, &fakeClient{}, &fakeCloner{}, log.New(io.Discard, "", 0), false)
+	mm, _ := m.Update(loadedMsg{cands: cands, gen: 1, occupancy: hop.Occupancy{OK: true}})
+	for _, width := range []int{40, 60, 80} {
+		mm, _ = mm.(HopModel).Update(tea.WindowSizeMsg{Width: width, Height: 20})
+		v := stripANSI(mm.(HopModel).View())
+		if !strings.Contains(v, "  1:utahta") || !strings.Contains(v, "  2:a-work") || !strings.Contains(v, "utahta/h") {
+			t.Errorf("width %d: rows must keep the workspace and some of the repository:\n%s", width, v)
+		}
+		for l := range strings.SplitSeq(v, "\n") {
+			if lipgloss.Width(l) > width {
+				t.Errorf("width %d: line wraps: %q", width, l)
+			}
+		}
+	}
+}
+
+func TestTruncateSegsMarksEveryCut(t *testing.T) {
+	segs := []rowSeg{{text: "feat/"}, {text: "issue"}, {text: "-12"}}
+	for width, want := range map[int]string{0: "", 1: "…", 5: "feat…", 6: "feat/…", 10: "feat/issu…", 12: "feat/issue-…", 13: "feat/issue-12"} {
+		var got strings.Builder
+		for _, s := range truncateSegs(segs, width) {
+			got.WriteString(s.text)
+		}
+		if got.String() != want {
+			t.Errorf("width %d: got %q, want %q", width, got.String(), want)
+		}
+	}
+}
+
 func TestHopModelOpenBadgeWithoutSnapshot(t *testing.T) {
 	m := NewHop(config.Config{SearchPaths: []string{"/x"}}, &fakeClient{}, &fakeCloner{}, log.New(io.Discard, "", 0), false)
 	cands := []hop.Candidate{
 		{Kind: hop.KindWorktree, Path: "/x/w", Label: "w", OpenState: hop.OpenOpen, OpenWorkspaceID: "w7"}, // OpenCount 0: snapshot failed
-		{Kind: hop.KindRepo, Path: "/x/r", Label: "r", OpenState: hop.OpenOpen, OpenWorkspaceID: "w1", OpenCount: 3},
+		{Kind: hop.KindRepo, Path: "/x/r", Label: "r", OpenState: hop.OpenOpen, OpenWorkspaceID: "w1", OpenCount: 1},
 		{Kind: hop.KindRepo, Path: "/x/c", Label: "c", OpenState: hop.OpenClosed},
 	}
 	mm, _ := m.Update(loadedMsg{cands: cands, warn: nil, gen: 1, occupancy: hop.Occupancy{OK: true}})
@@ -242,8 +337,8 @@ func TestHopModelOpenBadgeWithoutSnapshot(t *testing.T) {
 	if l := find("w"); !strings.Contains(l, "·") {
 		t.Errorf("worktree open via list must show the glyph: %q", l)
 	}
-	if l := find("r"); !strings.Contains(l, "·3") {
-		t.Errorf("count glyph: %q", l)
+	if l := find("r"); !strings.Contains(l, "·") {
+		t.Errorf("open repository must show the glyph: %q", l)
 	}
 	if l := find("c"); strings.Contains(l, "·") {
 		t.Errorf("closed must not show the glyph: %q", l)

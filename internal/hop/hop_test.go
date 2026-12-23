@@ -18,29 +18,53 @@ import (
 
 //go:fix inline
 
-func TestMergeAgentStatus(t *testing.T) {
-	for _, statuses := range [][]string{
-		{"idle", "unknown"}, {"working", "idle"}, {"done", "working"},
-		{"blocked", "done"}, {"working", "future_status"}, {"idle", ""},
-	} {
-		for _, reverse := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/%s/reverse=%v", statuses[0], statuses[1], reverse), func(t *testing.T) {
-				workspaces := []herdr.Workspace{
-					{ID: "w1", Number: 1, AgentStatus: statuses[0], Worktree: &herdr.WorkspaceWorktree{CheckoutPath: "/repo"}},
-					{ID: "w2", Number: 2, AgentStatus: statuses[1], Worktree: &herdr.WorkspaceWorktree{CheckoutPath: "/repo"}},
-				}
-				if reverse {
-					workspaces[0], workspaces[1] = workspaces[1], workspaces[0]
-				}
-				for _, linked := range []bool{false, true} {
-					got := Merge([]scan.Repo{{Path: "/repo"}}, []gitx.WorktreeListing{{RepoRoot: "/parent", Worktrees: []gitx.WorktreeEntry{{Path: "/repo", IsLinked: linked}}}}, nil, &herdr.Snapshot{Workspaces: workspaces}, nil)
-					if len(got) != 1 || got[0].AgentStatus != statuses[0] || got[0].OpenCount != 2 || got[0].OpenWorkspaceID != "w1" {
-						t.Fatalf("linked=%v: %+v", linked, got)
-					}
-				}
-			})
+func TestMergeSharedPath(t *testing.T) {
+	workspaces := []herdr.Workspace{
+		{ID: "w2", Number: 2, Label: "review", AgentStatus: "blocked", Focused: true, Worktree: &herdr.WorkspaceWorktree{CheckoutPath: "/repo"}},
+		{ID: "w1", Number: 1, Label: "api", AgentStatus: "idle", Worktree: &herdr.WorkspaceWorktree{CheckoutPath: "/repo"}},
+	}
+	for _, linked := range []bool{false, true} {
+		got := Merge([]scan.Repo{{Path: "/repo"}}, []gitx.WorktreeListing{{RepoRoot: "/parent", Worktrees: []gitx.WorktreeEntry{{Path: "/repo", IsLinked: linked}}}}, nil, &herdr.Snapshot{Workspaces: workspaces}, nil)
+		if len(got) != 2 {
+			t.Fatalf("linked=%v: want a row per workspace: %+v", linked, got)
+		}
+		for i, want := range []struct {
+			id, name, status string
+			current          bool
+		}{{"w1", "1:api", "idle", false}, {"w2", "2:review", "blocked", true}} {
+			c := got[i]
+			if c.OpenWorkspaceID != want.id || c.WorkspaceName != want.name || c.AgentStatus != want.status || c.Current != want.current || !c.IsOpen() || c.OpenCount != 2 || strings.Join(c.WorkspaceIDs, " ") != want.id {
+				t.Errorf("linked=%v row %d: %+v", linked, i, c)
+			}
 		}
 	}
+
+	got := Merge([]scan.Repo{{Path: "/repo"}}, nil, nil, &herdr.Snapshot{Workspaces: workspaces[:1]}, nil)
+	if len(got) != 1 || got[0].WorkspaceName != "" || got[0].AgentStatus != "blocked" {
+		t.Errorf("a lone workspace needs no name: %+v", got)
+	}
+}
+
+func TestMergeStandaloneSharedPath(t *testing.T) {
+	snap := &herdr.Snapshot{}
+	for i, dir := range []string{"/home/u", "/home/u", "/tmp", ""} {
+		id := fmt.Sprintf("w%d", i+1)
+		snap.Workspaces = append(snap.Workspaces, herdr.Workspace{ID: id, Number: i + 1, Label: "api", ActiveTabID: id})
+		snap.Layouts = append(snap.Layouts, herdr.Layout{TabID: id, FocusedPaneID: id})
+		snap.Panes = append(snap.Panes, herdr.Pane{ID: id, Cwd: new(dir)})
+	}
+	got := map[string]string{}
+	for _, c := range Merge(nil, nil, nil, snap, nil) {
+		got[c.OpenWorkspaceID] = fmt.Sprintf("%s %d", c.WorkspaceName, c.OpenCount)
+	}
+	for id, want := range map[string]string{"w1": "1:api 2", "w2": "2:api 2", "w3": " 1", "w4": " 1"} {
+		if got[id] != want {
+			t.Errorf("%s: got %q, want %q", id, got[id], want)
+		}
+	}
+}
+
+func TestMergeStandaloneAgentStatus(t *testing.T) {
 	snap := &herdr.Snapshot{Workspaces: []herdr.Workspace{{ID: "orphan", AgentStatus: "done"}}}
 	got := Merge(nil, nil, nil, snap, nil)
 	if len(got) != 1 || got[0].AgentStatus != "done" || got[0].Kind != KindWorkspace {
@@ -66,8 +90,8 @@ func TestMerge(t *testing.T) {
 		Workspaces: []herdr.Workspace{
 			{ID: "w2", Number: 2, ActiveTabID: "w2:t1", Focused: true},                   // repoB via focused pane cwd; the invoking workspace
 			{ID: "w1", Number: 1, ActiveTabID: "w1:t1"},                                  // repoB via foreground_cwd fallback
-			{ID: "w7", Number: 7, Worktree: &herdr.WorkspaceWorktree{CheckoutPath: wtA}}, // herdr's worktree workspace: the focus target
-			{ID: "w9", Number: 9, ActiveTabID: "w9:t1"},                                  // plain ws whose pane sits on the same path: badge only
+			{ID: "w7", Number: 7, Worktree: &herdr.WorkspaceWorktree{CheckoutPath: wtA}}, // herdr's worktree workspace
+			{ID: "w9", Number: 9, ActiveTabID: "w9:t1"},                                  // plain ws whose pane sits on the same path: a row of its own
 			{ID: "w5", Number: 5, Label: "orphan", ActiveTabID: "w5:t1"},                 // no layout -> path unknown
 			{ID: "w6", Number: 6, ActiveTabID: "w6:t1"},                                  // path outside search
 		},
@@ -88,26 +112,25 @@ func TestMerge(t *testing.T) {
 	got := Merge(repos, wts, nil, snap, []string{root})
 
 	byPath := map[string]Candidate{}
+	open := map[string][]string{}
 	for _, c := range got {
 		byPath[c.Path] = c
+		open[c.Path] = append(open[c.Path], c.OpenWorkspaceID)
 	}
-	if len(got) != 5 {
-		t.Fatalf("want 5 rows, got %d: %+v", len(got), got)
+	if len(got) != 7 {
+		t.Fatalf("want 7 rows, got %d: %+v", len(got), got)
 	}
 	a := byPath[repoA]
 	if a.Kind != KindRepo || a.OpenState != OpenClosed || a.Label != "o/a" {
 		t.Errorf("repoA: %+v", a)
 	}
 	w := byPath[wtA]
-	if w.Kind != KindWorktree || w.OpenWorkspaceID != "w7" || !w.IsOpen() || w.OpenCount != 2 || w.RepoRoot != repoA || w.Branch != "feat" || w.RepoLabel != "o/a" {
+	if w.Kind != KindWorktree || strings.Join(open[wtA], " ") != "w7 w9" || !w.IsOpen() || w.OpenCount != 2 || w.RepoRoot != repoA || w.Branch != "feat" || w.RepoLabel != "o/a" {
 		t.Errorf("worktree: %+v", w)
 	}
 	b := byPath[repoB]
-	if strings.Join(b.WorkspaceIDs, " ") != "w2 w1" || strings.Join(w.WorkspaceIDs, " ") != "w7 w9" {
-		t.Fatalf("history must include all workspace matches: repo=%v worktree=%v", b.WorkspaceIDs, w.WorkspaceIDs)
-	}
-	if b.OpenWorkspaceID != "w1" || !b.IsOpen() || b.OpenCount != 2 {
-		t.Errorf("repoB should switch to lowest number: %+v", b)
+	if strings.Join(open[repoB], " ") != "w1 w2" || !b.IsOpen() || b.OpenCount != 2 {
+		t.Errorf("repoB needs a row per workspace, by number: %v %+v", open[repoB], b)
 	}
 	if !b.Current || a.Current || w.Current {
 		t.Errorf("the focused workspace's row (and only it) is Current: a=%v b=%v w=%v", a.Current, b.Current, w.Current)
@@ -391,6 +414,7 @@ func TestWorktreeStatesAndApply(t *testing.T) {
 		{Kind: KindWorktree, Path: "/w/a1", RepoRoot: "/r/a", OpenState: OpenClosed}, // provisional: closed
 		{Kind: KindWorktree, Path: "/w/a2", RepoRoot: "/r/a", OpenState: OpenOpen, OpenWorkspaceID: "stale"},
 		{Kind: KindWorktree, Path: "/w/b1", RepoRoot: "/r/b", OpenState: OpenClosed},
+		{Kind: KindWorktree, Path: "/w/a1", RepoRoot: "/r/a", OpenState: OpenOpen, OpenWorkspaceID: "w8", OpenCount: 2},
 	}
 	st := WorktreeStates(context.Background(), h, cands)
 	if len(h.calls) != 2 { // one list per distinct repo root
@@ -405,6 +429,9 @@ func TestWorktreeStatesAndApply(t *testing.T) {
 	}
 	if c := cands[3]; c.OpenState != OpenUnknown {
 		t.Errorf("b1 must become unknown (its list failed): %+v", c)
+	}
+	if c := cands[4]; !c.IsOpen() || c.OpenWorkspaceID != "w8" {
+		t.Errorf("a shared worktree's row must keep its own workspace: %+v", c)
 	}
 	if c := cands[0]; c.OpenState != OpenClosed && c.OpenState != OpenUnknown {
 		// repo rows are untouched by ApplyWorktreeStates
